@@ -11,6 +11,7 @@ use crate::{
     connection::STREAMING_RECV_TIMEOUT,
     hand_gestures::{self, HAND_GESTURE_BUTTON_SET, HandGestureManager},
     input_mapping::ButtonMappingManager,
+    bitrate::{set_motion_speed_dps,set_motion_accel_dps2},
 };
 use alvr_common::{
     BODY_CHEST_ID, BODY_HIPS_ID, BODY_LEFT_ELBOW_ID, BODY_LEFT_FOOT_ID, BODY_LEFT_KNEE_ID,
@@ -35,6 +36,9 @@ use std::{
 };
 
 const DEG_TO_RAD: f32 = PI / 180.0;
+const EMA_ALPHA_SPEED: f32 = 0.02;  // smoothing for speed
+const EMA_ALPHA_ACCEL: f32 = 0.02;
+
 
 #[derive(Debug)]
 pub enum HandType {
@@ -57,6 +61,10 @@ pub struct TrackingManager {
     device_motions_history: HashMap<u64, VecDeque<(Duration, DeviceMotion)>>,
     hand_skeletons_history: [VecDeque<(Duration, [Pose; 26])>; 2],
     max_history_size: usize,
+    ema_speed_dps: Option<f32>,
+    ema_accel_dps2: Option<f32>,
+    last_ema_ts: Option<Duration>,
+    last_ema_speed_dps: Option<f32>,
 }
 
 impl TrackingManager {
@@ -67,6 +75,10 @@ impl TrackingManager {
             device_motions_history: HashMap::new(),
             hand_skeletons_history: [VecDeque::new(), VecDeque::new()],
             max_history_size,
+            ema_speed_dps: None,
+            ema_accel_dps2: None,
+            last_ema_ts: None,
+            last_ema_speed_dps: None,
         }
     }
 
@@ -179,6 +191,57 @@ impl TrackingManager {
                     cutoff(motion.linear_velocity, config.linear_velocity_cutoff);
                 motion.angular_velocity =
                     cutoff(motion.angular_velocity, config.angular_velocity_cutoff);
+            }
+            // lingzhi: convert the angular speed in radio to degrees per second for bitrate logic
+            
+            if device_id == *HEAD_ID {
+                // raw speed from current motion (ignore roll)
+                let yaw_dps   = motion.angular_velocity.y.abs().to_degrees();
+                let pitch_dps = motion.angular_velocity.x.abs().to_degrees();
+                let vp_dps_raw = yaw_dps.hypot(pitch_dps);
+
+                // EMA(speed)
+                let ema_speed = match self.ema_speed_dps {
+                    None => vp_dps_raw,
+                    Some(prev) => EMA_ALPHA_SPEED * vp_dps_raw + (1.0 - EMA_ALPHA_SPEED) * prev,
+                };
+                self.ema_speed_dps = Some(ema_speed);
+
+                // Acceleration from *smoothed* speed (derivative)
+                // Use previous EMA sample, not the raw history, to reduce noise.
+                let (dt_secs, accel_raw_dps2) = match (self.last_ema_ts, self.last_ema_speed_dps) {
+                    (Some(prev_ts), Some(prev_speed)) => {
+                        let dt = (timestamp.saturating_sub(prev_ts)).as_secs_f32();
+                        if dt > 0.0 {
+                            let a = (ema_speed - prev_speed) / dt;
+                            (dt, a)
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    }
+                    _ => (0.0, 0.0),
+                };
+
+                // EMA(accel)
+                let ema_accel = match self.ema_accel_dps2 {
+                    None => accel_raw_dps2,
+                    Some(prev) => EMA_ALPHA_ACCEL * accel_raw_dps2 + (1.0 - EMA_ALPHA_ACCEL) * prev,
+                };
+                self.ema_accel_dps2 = Some(ema_accel);
+
+                // Update EMA-derivative reference point
+                self.last_ema_ts = Some(timestamp);
+                self.last_ema_speed_dps = Some(ema_speed);
+
+                // Publish smoothed signals to bitrate.rs
+                set_motion_speed_dps(ema_speed);
+                set_motion_accel_dps2(accel_raw_dps2);
+
+                // Debug log
+                alvr_common::info!(
+                    "Head motion (EMA): dt={:.3}s, speed_raw={:.1}, speed_ema={:.1}, accel_raw={:.1}, accel_ema={:.1}",
+                    dt_secs, vp_dps_raw, ema_speed, accel_raw_dps2, ema_accel
+                );
             }
 
             if let Some(motions) = self.device_motions_history.get_mut(&device_id) {
