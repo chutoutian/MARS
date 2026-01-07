@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::bitrate::{set_total_latency_ms};
+
 const FULL_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 const EPS_INTERVAL: Duration = Duration::from_micros(1);
 
@@ -185,6 +187,8 @@ impl StatisticsManager {
         {
             frame.total_pipeline_latency = client_stats.total_pipeline_latency;
 
+            set_total_latency_ms(client_stats.total_pipeline_latency.as_secs_f32() * 1000.0);
+
             let game_time_latency = frame
                 .frame_present
                 .saturating_duration_since(frame.tracking_received);
@@ -261,7 +265,7 @@ impl StatisticsManager {
                 packet_bits / Duration::max(network_latency, EPS_INTERVAL).as_secs_f32();
             let bitrate_bps = packet_bits
                 / Duration::max(self.last_frame_present_interval, EPS_INTERVAL).as_secs_f32();
-
+            // set_real_bitrate_bps(bitrate_bps);
             // todo: use target timestamp in nanoseconds. the dashboard needs to use the first
             // timestamp as the graph time origin.
             alvr_events::send_event(EventType::GraphStatistics(GraphStatistics {
